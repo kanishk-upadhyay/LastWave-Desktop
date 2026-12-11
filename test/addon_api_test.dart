@@ -1340,6 +1340,64 @@ void main() {
       expect(container.read(losslessApiProvider).isConfigured, isTrue);
     });
   });
+
+  group('multi-addon search and routing', () {
+    test('parseAddonUrl preserves /u/<token>/ path-authenticated roots', () {
+      final p = AddonApi.parseAddonUrl(
+          'https://losslessbridge.example.com/u/my-discord-token/manifest.json');
+      expect(p?.root, 'https://losslessbridge.example.com/u/my-discord-token/');
+      expect(p?.token, '');
+      expect(
+          AddonApi.tokenOfRoot(
+              'https://losslessbridge.example.com/u/my-discord-token/'),
+          '');
+    });
+
+    test('searches all addons and routes stream fetches only to sourceRoot',
+        () async {
+      final dio = Dio();
+      final adapter = _MultiAddonAdapter();
+      dio.httpClientAdapter = adapter;
+      final api = AddonApi([
+        'https://addon1.example.com/',
+        'https://addon2.example.com/u/tok123/',
+      ], dio);
+
+      final stream = await api.resolveStream(
+        title: 'Test Song',
+        artist: 'Test Artist',
+      );
+      expect(stream, isNotNull);
+      expect(stream!.url, 'https://cdn2.example.com/ne_42.flac');
+      expect(adapter.searchedHosts,
+          containsAll(['addon1.example.com', 'addon2.example.com']));
+      // addon1's id must never be replayed to addon2, and vice versa.
+      expect(adapter.streamCalls, [
+        'addon1.example.com/stream/a1_1',
+        'addon2.example.com/u/tok123/stream/td_1',
+        'addon2.example.com/u/tok123/stream/qq_2',
+        'addon2.example.com/u/tok123/stream/td_3',
+        'addon2.example.com/u/tok123/stream/ne_42',
+      ]);
+    });
+
+    test('429 on first addon does not abort second addon', () async {
+      final dio = Dio();
+      final adapter = _MultiAddonAdapter(addon1QuotaExceeded: true);
+      dio.httpClientAdapter = adapter;
+      final api = AddonApi([
+        'https://addon1.example.com/',
+        'https://addon2.example.com/u/tok123/',
+      ], dio);
+
+      final stream = await api.resolveStream(
+        title: 'Test Song',
+        artist: 'Test Artist',
+      );
+      expect(stream, isNotNull);
+      expect(stream!.url, 'https://cdn2.example.com/ne_42.flac');
+    });
+  });
 }
 
 /// Stub Dio adapter: records search queries and stream mints; answers an
@@ -1496,6 +1554,94 @@ class _FlakyAdapter implements HttpClientAdapter {
         return ResponseBody.fromString('blip', 500);
       }
       return _json(streamPayload);
+    }
+    return ResponseBody.fromString('nope', 404);
+  }
+
+  @override
+  void close({bool force = false}) {}
+}
+
+
+class _MultiAddonAdapter implements HttpClientAdapter {
+  _MultiAddonAdapter({this.addon1QuotaExceeded = false});
+
+  final bool addon1QuotaExceeded;
+  final Set<String> searchedHosts = {};
+  final List<String> streamCalls = [];
+
+  static ResponseBody _json(Map<String, dynamic> payload) =>
+      ResponseBody.fromString(
+        jsonEncode(payload),
+        200,
+        headers: {
+          Headers.contentTypeHeader: [Headers.jsonContentType],
+        },
+      );
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options,
+      Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    final host = options.uri.host;
+    final path = options.uri.path;
+    if (path.endsWith('/search')) {
+      searchedHosts.add(host);
+      if (host == 'addon1.example.com') {
+        if (addon1QuotaExceeded) {
+          return ResponseBody.fromString('{}', 429, headers: {
+            Headers.contentTypeHeader: [Headers.jsonContentType],
+          });
+        }
+        return _json({
+          'tracks': [
+            {
+              'id': 'a1_1',
+              'title': 'Test Song',
+              'artist': 'Test Artist',
+              'duration': 200,
+            }
+          ]
+        });
+      }
+      return _json({
+        'tracks': [
+          {
+            'id': 'td_1',
+            'title': 'Test Song',
+            'artist': 'Test Artist',
+            'duration': 200,
+          },
+          {
+            'id': 'qq_2',
+            'title': 'Test Song',
+            'artist': 'Test Artist',
+            'duration': 200,
+          },
+          {
+            'id': 'td_3',
+            'title': 'Test Song',
+            'artist': 'Test Artist',
+            'duration': 200,
+          },
+          {
+            'id': 'ne_42',
+            'title': 'Test Song',
+            'artist': 'Test Artist',
+            'duration': 200,
+          },
+        ]
+      });
+    }
+    if (path.contains('/stream/')) {
+      streamCalls.add('$host$path');
+      if (path.endsWith('/stream/ne_42')) {
+        return _json({
+          'url': 'https://cdn2.example.com/ne_42.flac',
+          'bitDepth': 16,
+          'sampleRate': 44100,
+        });
+      }
+      return ResponseBody.fromString('not found', 404);
     }
     return ResponseBody.fromString('nope', 404);
   }

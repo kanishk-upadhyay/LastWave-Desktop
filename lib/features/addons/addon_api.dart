@@ -224,9 +224,16 @@ class AddonApi implements LosslessSource {
   /// entries tagged only for other tiers (e.g. a hi_res-only original
   /// invisible at the default tier 27). Tier fallback still happens at
   /// fetch time via [serverQualitiesForTier].
+  /// Query all configured addons and merge their results, tagging each
+  /// track with its [AddonTrack.sourceRoot] so stream fetches only hit the
+  /// addon that returned it. A 429 from one addon does not abort others;
+  /// it only throws if every addon is quota-exhausted.
   Future<List<AddonTrack>> searchTracks(String query,
       {int limit = 15, String quality = 'lossless', bool atmos = false}) async {
-    for (final root in bases) {
+    if (bases.isEmpty) return const [];
+    AddonQuotaException? quotaError;
+    var anyOk = false;
+    final perRoot = await Future.wait(bases.map((root) async {
       try {
         final path = '${Uri.parse(root).path}search';
         final res = await _dio.get<Map<String, dynamic>>(
@@ -237,25 +244,29 @@ class AddonApi implements LosslessSource {
             'atmos': atmos ? 'auto' : 'none',
           },
           options: Options(headers: _signHeaders('GET', root, path)),
-        ).timeout(const Duration(seconds: 12));
+        ).timeout(const Duration(seconds: 6));
+        anyOk = true;
         final data = res.data ?? const {};
         final tracks = data['tracks'];
-        if (tracks is! List) continue;
-        final out = tracks
+        if (tracks is! List) return const <AddonTrack>[];
+        return tracks
             .whereType<Map<String, dynamic>>()
-            .map(AddonTrack.fromJson)
+            .map((j) => AddonTrack.fromJson(j, sourceRoot: root))
             .where((t) => t.id.isNotEmpty && t.title.isNotEmpty)
             .take(limit)
             .toList();
-        if (out.isNotEmpty) return out;
       } on DioException catch (e) {
-        if (e.response?.statusCode == 429) rethrow;
-        continue;
+        if (e.response?.statusCode == 429) {
+          quotaError ??= AddonQuotaException.fromResponse(e.response);
+        }
+        return const <AddonTrack>[];
       } catch (_) {
-        continue;
+        return const <AddonTrack>[];
       }
-    }
-    return const [];
+    }));
+    final merged = [for (final list in perRoot) ...list];
+    if (merged.isEmpty && !anyOk && quotaError != null) throw quotaError!;
+    return merged;
   }
 
   static String _clean(String s) {
@@ -1123,8 +1134,13 @@ class AddonApi implements LosslessSource {
         return null;
       } on DioException catch (e) {
         _recordQuota(root, e.response?.headers);
-        if (e.response?.statusCode == 429) {
+        final status = e.response?.statusCode ?? 0;
+        if (status == 429) {
           throw AddonQuotaException.fromResponse(e.response);
+        }
+        // Definitive 4xx (e.g. 404 track not found) will not succeed on retry.
+        if (status >= 400 && status < 500) {
+          return null;
         }
         if (attempt == 0) {
           // One quick retry: a transient mint failure clears on the
@@ -1675,7 +1691,9 @@ class AddonApi implements LosslessSource {
         if (!good) continue;
         ok++;
         for (final item in items) {
-          if (seenIds.add(item.id)) pool.add(item);
+          if (seenIds.add('${item.sourceRoot ?? ''}::${item.id}')) {
+            pool.add(item);
+          }
         }
       }
       return ok;
@@ -1709,7 +1727,7 @@ class AddonApi implements LosslessSource {
         album: album,
       );
       languageRejected = faithful.isNotEmpty && gated.isEmpty;
-      return gated.take(isAtmosPreferred ? 4 : 3).toList();
+      return gated;
     }
 
     queriesOk += await searchAll(queries.take(1));
@@ -1789,6 +1807,7 @@ class AddonApi implements LosslessSource {
         'ranked=${ranked.length} kept=${matches.length} '
         'at_ms=${totalSw.elapsedMilliseconds}');
     var fetchAttempts = 0;
+    AddonQuotaException? quotaError;
     final fetchSw = Stopwatch()..start();
     // All mint attempts of this resolve share one budget; each request
     // gets whatever is left, so a stalling host costs one wait, not a
@@ -1804,14 +1823,17 @@ class AddonApi implements LosslessSource {
               ? orderedMatches.where((m) => !isAtmosCandidate(m)).toList()
               : orderedMatches);
 
-      for (final match in targetCandidates.take(wantAtmos ? 3 : 2)) {
-        for (final root in bases) {
+      for (final match in targetCandidates.take(5)) {
+        final targetRoots =
+            match.sourceRoot != null ? [match.sourceRoot!] : bases;
+        for (final root in targetRoots) {
           try {
             final remaining = _mintBudget - mintSw.elapsed;
             if (remaining <= const Duration(milliseconds: 400)) {
               TraceCrumb.write('resolve stage=stream-budget $label '
                   'spent_ms=${mintSw.elapsedMilliseconds} '
                   'attempts=$fetchAttempts result=exhausted');
+              if (quotaError != null) throw quotaError;
               return null;
             }
             final timeout =
@@ -1844,10 +1866,11 @@ class AddonApi implements LosslessSource {
               }
               return stream;
             }
-          } on AddonQuotaException {
+          } on AddonQuotaException catch (e) {
             TraceCrumb.write('resolve stage=stream $label '
                 'tier=$serverQuality result=quota');
-            rethrow;
+            quotaError ??= e;
+            continue;
           } catch (_) {
             TraceCrumb.write('resolve stage=stream $label '
                 'tier=$serverQuality attempt=$fetchAttempts result=error');
@@ -1864,6 +1887,7 @@ class AddonApi implements LosslessSource {
       }
     }
     fetchSw.stop();
+    if (quotaError != null) throw quotaError;
     if (kDebugMode) {
       debugPrint('LastWave-Timing addon title="$title" '
           'search_ms=$searchMs fetch_ms=${fetchSw.elapsedMilliseconds} '
@@ -1919,6 +1943,7 @@ class AddonTrack {
   final String audioMode;
   final List<String> audioModes;
   final String quality;
+  final String? sourceRoot;
 
   const AddonTrack({
     required this.id,
@@ -1932,9 +1957,11 @@ class AddonTrack {
     this.audioMode = '',
     this.audioModes = const [],
     this.quality = '',
+    this.sourceRoot,
   });
 
-  factory AddonTrack.fromJson(Map<String, dynamic> json) {
+  factory AddonTrack.fromJson(Map<String, dynamic> json,
+      {String? sourceRoot}) {
     final duration = json['duration'];
     final modes = json['audioModes'];
     return AddonTrack(
@@ -1956,6 +1983,7 @@ class AddonTrack {
           ? modes.map((e) => e.toString()).toList()
           : const [],
       quality: json['quality']?.toString() ?? '',
+      sourceRoot: sourceRoot,
     );
   }
 
